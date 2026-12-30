@@ -6,100 +6,19 @@ import sys
 import subprocess
 import numpy as np
 
+from src.model.numerical import (
+    fixed_budget_beta,
+    lambda_signal,
+    growth_signal_compensation,
+    compute_epsilon_c_signal,
+    compute_r_star,
+)
+
 try:
     from joblib import Parallel, delayed
     _HAS_JOBLIB = True
 except Exception:
     _HAS_JOBLIB = False
-
-
-def fixed_budget_beta(d, x, c0, kbar_h):
-    d = int(d)
-    x = float(x)
-    c0 = float(c0)
-    kbar_h = float(kbar_h)
-
-    if d <= 2:
-        raise ValueError("d 必须满足 d >= 3")
-    if x < 0:
-        raise ValueError("x 必须非负")
-    if c0 <= 0 or kbar_h <= 0:
-        raise ValueError("c0 和 kbar_h 必须为正")
-
-    # Fix the mean incident-hyperedge budget while setting beta_d / beta_2 = x.
-    beta_2 = (kbar_h / c0) / (1.0 + x / (d - 1.0))
-    beta_d = x * beta_2
-
-    return {2: beta_2, d: beta_d}
-
-
-def lambda_signal(eps, K):
-    eps = float(eps)
-    K = int(K)
-    return (1.0 - eps) / (1.0 + (K - 1.0) * eps)
-
-
-def growth_signal_compensation(eps, d, x, r, K, kbar_h):
-    eps = float(eps)
-    d = int(d)
-    x = float(x)
-    r = float(r)
-    K = int(K)
-    kbar_h = float(kbar_h)
-
-    if not (0.0 <= eps <= 1.0):
-        raise ValueError("eps 必须位于 [0,1]")
-    if r <= 0:
-        raise ValueError("r 必须为正")
-
-    chi_d = 2.0 / (d * (d - 1.0))
-    lam2 = lambda_signal(eps, K)
-    lamd = lambda_signal(eps ** r, K)
-
-    return (
-        kbar_h
-        / (1.0 + x / (d - 1.0))
-        * (lam2**2 + x * chi_d**2 * lamd**2)
-    )
-
-
-def compute_epsilon_c_signal(d, x, r, K=4, kbar_h=8.0, tol=1e-12):
-    g0 = growth_signal_compensation(
-        eps=0.0,
-        d=d,
-        x=x,
-        r=r,
-        K=K,
-        kbar_h=kbar_h,
-    )
-
-    if g0 <= 1.0:
-        return 0.0
-
-    lo = 0.0
-    hi = 1.0 - 1e-14
-
-    for _ in range(200):
-        mid = 0.5 * (lo + hi)
-
-        gmid = growth_signal_compensation(
-            eps=mid,
-            d=d,
-            x=x,
-            r=r,
-            K=K,
-            kbar_h=kbar_h,
-        )
-
-        if gmid > 1.0:
-            lo = mid
-        else:
-            hi = mid
-
-        if hi - lo < tol:
-            break
-
-    return 0.5 * (lo + hi)
 
 
 def compute_structural_collapse_point(d, kbar_h):
@@ -122,65 +41,6 @@ def compute_structural_collapse_point(d, kbar_h):
         )
 
     return np.inf
-
-
-def compute_r_star(d, K, kbar_h):
-    d = int(d)
-    K = int(K)
-    kbar_h = float(kbar_h)
-
-    if kbar_h <= 1.0:
-        return {
-            "exists": False,
-            "r_star": np.inf,
-            "eps0": 0.0,
-            "lambda_d_star": np.inf,
-            "z_star": np.nan,
-            "boundary": d**2 * (d - 1.0) / 4.0,
-        }
-
-    boundary = d**2 * (d - 1.0) / 4.0
-    sqrt_k = np.sqrt(kbar_h)
-
-    eps0 = (
-        (sqrt_k - 1.0)
-        / (sqrt_k + K - 1.0)
-    )
-
-    lambda_d_star = (
-        d
-        * np.sqrt(d - 1.0)
-        / (2.0 * sqrt_k)
-    )
-
-    if not (kbar_h > boundary) or lambda_d_star >= 1.0:
-        return {
-            "exists": False,
-            "r_star": np.inf,
-            "eps0": float(eps0),
-            "lambda_d_star": float(lambda_d_star),
-            "z_star": 0.0 if np.isclose(lambda_d_star, 1.0) else np.nan,
-            "boundary": float(boundary),
-        }
-
-    z_star = (
-        (1.0 - lambda_d_star)
-        / (1.0 + (K - 1.0) * lambda_d_star)
-    )
-
-    r_star = (
-        np.log(z_star)
-        / np.log(eps0)
-    )
-
-    return {
-        "exists": True,
-        "r_star": float(r_star),
-        "eps0": float(eps0),
-        "lambda_d_star": float(lambda_d_star),
-        "z_star": float(z_star),
-        "boundary": float(boundary),
-    }
 
 
 def compute_signal_theory(d, x, r, K, c0, kbar_h):

@@ -1,11 +1,13 @@
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, Array3};
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
+
+mod temporal_spatial;
 
 
 struct PsiPart {
@@ -1440,11 +1442,145 @@ fn compute_psi_tilde_all_loop_p<'py>(
 // }
 
 
+/// 输入一组对数值，输出稳定的 log(sum(exp(x)))；全为负无穷时返回负无穷。
+/// 计算公式：m=max(x), LSE(x)=m+log(sum(exp(x-m)))。
+fn temporal_logsumexp(values: &[f64]) -> f64 {
+    let max_value = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if max_value == f64::NEG_INFINITY {
+        return max_value;
+    }
+    max_value + values.iter().map(|v| (v - max_value).exp()).sum::<f64>().ln()
+}
+
+/// 输入对数权重并原地归一化；无可行状态时返回错误。
+/// 计算公式：log p_a = x_a - LSE(x)。
+fn temporal_normalize(values: &mut [f64]) -> Result<(), String> {
+    let normalizer = temporal_logsumexp(values);
+    if !normalizer.is_finite() {
+        return Err("Temporal chain has no finite-probability assignment".to_string());
+    }
+    for value in values {
+        *value -= normalizer;
+    }
+    Ok(())
+}
+
+/// 输入一个节点的空间证据、转移和先验；输出该节点所有时刻的 log f、log g、log q。
+/// 计算公式：f_0=n, g_{T-1}=1, f_{t+1}(b)∝sum_a f_t(a)L_t(a)P_ab,
+/// g_t(a)∝sum_b P_ab L_{t+1}(b)g_{t+1}(b), q_t(a)∝f_t(a)L_t(a)g_t(a)。
+fn temporal_node_chain(
+    node: usize, t_count: usize, n_count: usize, k_count: usize,
+    likelihood: &[f64], transition: &[f64], prior: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), String> {
+    let mut forward = vec![0.0; t_count * k_count];
+    let mut backward = vec![0.0; t_count * k_count];
+    let mut marginal = vec![0.0; t_count * k_count];
+    let mut terms = vec![0.0; k_count];
+    let mut message = vec![0.0; k_count];
+    forward[..k_count].copy_from_slice(prior);
+
+    // f_{t+1}(b) proportional to sum_a f_t(a) L_t(a) P[a,b].
+    for t in 1..t_count {
+        for b in 0..k_count {
+            for a in 0..k_count {
+                terms[a] = forward[(t - 1) * k_count + a]
+                    + likelihood[((t - 1) * n_count + node) * k_count + a]
+                    + transition[a * k_count + b];
+            }
+            message[b] = temporal_logsumexp(&terms);
+        }
+        temporal_normalize(&mut message)?;
+        forward[t * k_count..(t + 1) * k_count].copy_from_slice(&message);
+    }
+
+    // g_{T-1}(a)=1, represented by log(g)=0 for each a.
+    // g_t(a) proportional to sum_b P[a,b] L_{t+1}(b) g_{t+1}(b).
+    for t in (0..t_count - 1).rev() {
+        for a in 0..k_count {
+            for b in 0..k_count {
+                terms[b] = transition[a * k_count + b]
+                    + likelihood[((t + 1) * n_count + node) * k_count + b]
+                    + backward[(t + 1) * k_count + b];
+            }
+            message[a] = temporal_logsumexp(&terms);
+        }
+        temporal_normalize(&mut message)?;
+        backward[t * k_count..(t + 1) * k_count].copy_from_slice(&message);
+    }
+
+    // q_t(a) proportional to f_t(a) L_t(a) g_t(a).
+    for t in 0..t_count {
+        for a in 0..k_count {
+            message[a] = forward[t * k_count + a]
+                + likelihood[(t * n_count + node) * k_count + a]
+                + backward[t * k_count + a];
+        }
+        temporal_normalize(&mut message)?;
+        marginal[t * k_count..(t + 1) * k_count].copy_from_slice(&message);
+    }
+    Ok((forward, backward, marginal))
+}
+
+/// 输入 log_likelihood (T,N,K), log_transition (K,K), log_prior (K,)；
+/// 输出三个 (T,N,K) 的 log f、log g、log q 数组；无可行路径时抛出 ValueError。
+/// 计算公式见 temporal_node_chain；节点间并行，节点内沿时间递推。
+#[pyfunction]
+fn compute_temporal_chain<'py>(
+    py: Python<'py>,
+    log_likelihood: PyReadonlyArray3<'py, f64>,
+    log_transition: PyReadonlyArray2<'py, f64>,
+    log_prior: PyReadonlyArray1<'py, f64>,
+) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray3<f64>>, Bound<'py, PyArray3<f64>>)> {
+    let shape = log_likelihood.shape();
+    let (t_count, n_count, k_count) = (shape[0], shape[1], shape[2]);
+    if t_count == 0 || n_count == 0 || k_count == 0
+        || log_transition.shape() != [k_count, k_count]
+        || log_prior.shape() != [k_count] {
+        return Err(PyValueError::new_err("Expected shapes (T,N,K), (K,K), (K,) with positive dimensions"));
+    }
+    // ndarray iteration follows logical C order even for non-contiguous views.
+    let likelihood: Vec<f64> = log_likelihood.as_array().iter().copied().collect();
+    let transition: Vec<f64> = log_transition.as_array().iter().copied().collect();
+    let prior: Vec<f64> = log_prior.as_array().iter().copied().collect();
+    if likelihood.iter().chain(transition.iter()).chain(prior.iter())
+        .any(|x| x.is_nan() || *x == f64::INFINITY) {
+        return Err(PyValueError::new_err("Temporal log inputs must not contain NaN or positive infinity"));
+    }
+    let results = py.detach(|| {
+        let compute = |node| temporal_node_chain(node, t_count, n_count, k_count,
+                                                 &likelihood, &transition, &prior);
+        if n_count >= 256 {
+            (0..n_count).into_par_iter().map(compute).collect::<Vec<_>>()
+        } else {
+            (0..n_count).map(compute).collect::<Vec<_>>()
+        }
+    });
+    let mut forward = vec![0.0; t_count * n_count * k_count];
+    let mut backward = vec![0.0; t_count * n_count * k_count];
+    let mut marginal = vec![0.0; t_count * n_count * k_count];
+    for (node, result) in results.into_iter().enumerate() {
+        let (f, g, q) = result.map_err(PyValueError::new_err)?;
+        for t in 0..t_count {
+            let dst = (t * n_count + node) * k_count;
+            let src = t * k_count;
+            forward[dst..dst + k_count].copy_from_slice(&f[src..src + k_count]);
+            backward[dst..dst + k_count].copy_from_slice(&g[src..src + k_count]);
+            marginal[dst..dst + k_count].copy_from_slice(&q[src..src + k_count]);
+        }
+    }
+    let shape = (t_count, n_count, k_count);
+    Ok((Array3::from_shape_vec(shape, forward).unwrap().into_pyarray(py),
+        Array3::from_shape_vec(shape, backward).unwrap().into_pyarray(py),
+        Array3::from_shape_vec(shape, marginal).unwrap().into_pyarray(py)))
+}
+
 #[pymodule]
 fn rust_hysbm<'py>(
     _py: Python<'py>,
     m: &Bound<'py, PyModule>,
 ) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(compute_temporal_chain, m)?)?;
+    m.add_function(wrap_pyfunction!(temporal_spatial::compute_spatial_snapshots, m)?)?;
 
     // ===============================
     // Legacy interface

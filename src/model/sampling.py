@@ -200,7 +200,7 @@ def _sample_binary_interactions(
 ) -> list[tuple[int]]:
     """Sample all the possible binary interactions between two nodes from their
     Bernoulli distribution.
-    In sampling, it is assumed that :math::`\kappa_2=1`.
+    For pairwise interactions, :math:`\\kappa_2=1`.
     Therefore, the Bernoulli probabilities are simply given by the affinity matrix p.
     """
     if rng is None:

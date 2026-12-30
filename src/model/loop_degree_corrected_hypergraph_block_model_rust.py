@@ -150,7 +150,7 @@ def posterior_statistics(model, B):
 def sparse_exposure(p, theta, q, orders):
     """Return Lambda_d = chi_d/2 (T_d/N)^(d-2) S_d.T p_d S_d."""
     # Aggregate the many absent hyperedges into per-layer Lambda_d under the sparse approximation.
-    # S_d[a] = sum_i theta_i^(d) q_i(a)，T_d = sum_i theta_i^(d)。
+    # S_d[a] = sum_i theta_i^(d) q_i(a),  T_d = sum_i theta_i^(d).
     # Mean-one theta gives T_d/N=1. Local n is the node count, not the community prior.
     n = q.shape[0]
     result = np.empty(len(orders), dtype=float)
@@ -262,6 +262,35 @@ def community_activity_proposal(counts, q, *, mode="soft", lower=1e-10):
     return result
 
 
+def _compute_log_shifted_shape_cost(exposure, prior):
+    r"""Return shifted costs and their logs for symmetric exposure A >= 0 and prior n > 0.
+
+    Formulas
+    --------
+        c_ab=A_ab/(n_a*n_b), delta_ab=c_ab-min(c). Return log(delta) and delta.
+        c_ab=m_ab*2**e_ab,
+        delta_ab=(m_ab-m_min*2**(e_min-e_ab))*2**e_ab.
+
+    Use frexp to avoid underflow in n_a*n_b and overflow in c_ab.
+    The minimum maps to -inf in log space. Use direct values only where representable.
+    """
+    prior_mantissa, prior_exponent = np.frexp(prior)
+    mantissa, exponent = np.frexp(exposure)
+    mantissa, extra = np.frexp(mantissa / np.outer(prior_mantissa,prior_mantissa))
+    exponent = exponent-prior_exponent[:,None]-prior_exponent[None,:]+extra
+    if np.all(exposure > 0):
+        minimum_exponent = exponent.min()
+        minimum_mantissa = mantissa[exponent == minimum_exponent].min()
+        with np.errstate(under="ignore"):
+            mantissa = mantissa-np.ldexp(minimum_mantissa,minimum_exponent-exponent)
+    with np.errstate(divide="ignore",over="ignore",under="ignore"):
+        log_cost = np.log(mantissa)+exponent*np.log(2.)
+        direct = np.ldexp(mantissa,exponent)
+    normal = np.isfinite(direct) & (direct >= np.finfo(float).tiny)
+    log_cost[normal] = np.log(direct[normal])
+    return log_cost, direct
+
+
 def shared_shape_proposal(responsibilities, exposure, n, initial=None):
     """Optimize a shared shape at fixed beliefs, activities, scales and prior.
 
@@ -271,9 +300,18 @@ def shared_shape_proposal(responsibilities, exposure, n, initial=None):
     For positive counts the solution is ``R / (A + lambda*outer(n,n))``.
 
     The scalar solve uses x_ab=n_a*n_b*W_ab. At a boundary optimum, zero-count
-    coordinates having the smallest linear cost receive any remaining mass.
+    entries with the lowest cost share the weight needed to make sum(x) = 1.
     No artificial pseudocount is added. All-zero R is deliberately a no-op on
     the normalized initial shape (or ones), not a claim of optimality.
+
+    Inputs are symmetric nonnegative (K,K) R/A, positive (K,) n, and an
+    optional initial (K,K) W; the output is a normalized symmetric (K,K) W.
+    Weights, shifted costs and the multiplier are retained in log space:
+        log x_ab = log R_ab - log(delta_ab + t), sum_ab x_ab = 1.
+    The final W is recovered from log x_ab-log n_a-log n_b directly. Only
+    positive-count outputs below float range are rounded to the smallest
+    positive float; counts themselves have no floor. Exact zero counts may
+    correspond to either W_ab=0 or a positive W_ab at a boundary optimum.
 
     This helper applies no probability cap. Clipping its result, changing n
     or theta, or applying heuristic weighted BP is outside its M-step guarantee.
@@ -295,73 +333,86 @@ def shared_shape_proposal(responsibilities, exposure, n, initial=None):
                 or np.any(result < 0)
                 or not np.allclose(result, result.T, rtol=1e-12, atol=1e-14)):
             raise ValueError(f"{name} must be a finite nonnegative symmetric K by K matrix")
-        return .5 * result + .5 * result.T
+        # Preserve equal subnormal entries: halving each operand could erase them.
+        lower, upper = np.minimum(result,result.T), np.maximum(result,result.T)
+        return lower+.5*(upper-lower)
 
     count = symmetric_matrix(responsibilities, "responsibilities")
     linear = symmetric_matrix(exposure, "exposure")
     base = None if initial is None else symmetric_matrix(initial, "initial")
-    constraint = np.outer(prior, prior)
-    if np.any(constraint == 0):
-        raise ValueError("n is too small to represent the shape constraint")
+    log_prior = np.log(prior)
+    log_constraint = log_prior[:,None]+log_prior[None,:]
     if base is not None:
-        mean = float(prior @ base @ prior)
-        if not np.isfinite(mean) or mean <= 0:
+        with np.errstate(divide="ignore"):
+            log_base = np.log(base)
+        log_mean = np.logaddexp.reduce((log_base+log_constraint).ravel())
+        if not np.isfinite(log_mean):
             raise ValueError("initial must have a positive finite prior-weighted mean")
-        base = base / mean
+        with np.errstate(over="ignore",under="ignore"):
+            base = np.exp(log_base-log_mean)
         if not np.isfinite(base).all():
             raise ValueError("Normalized initial shape is not finite")
     if not np.any(count > 0):
         return np.ones(shape) if base is None else base
 
-    # Common objective rescaling leaves the optimizer unchanged, while avoiding
-    # large raw counts/exposures in the multiplier solve.
-    scale = max(float(count.max()), float(linear.max()))
-    weight = count / scale
     positive = count > 0
-    if np.any(weight[positive] == 0):
-        raise ValueError("Responsibilities and exposure have an unrepresentable dynamic range")
-    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        cost = (linear / scale) / constraint
-    if not np.isfinite(cost).all():
-        raise ValueError("Prior-weighted exposure is not finite")
-    shifted_cost = cost - cost.min()
-    positive_cost = shifted_cost[positive]
-    positive_weight = weight[positive]
-    mass = np.zeros(shape)
-    at_boundary = (float(np.sum(positive_weight / positive_cost))
-                   if np.all(positive_cost > 0) else np.inf)
-    # Do not add arbitrary pseudocounts: the optimum may lie on a boundary with some W_ab=0.
-    if at_boundary <= 1.:
-        mass[positive] = positive_weight / positive_cost
-        flat = (~positive) & (shifted_cost == 0)
-        mass[flat] = (1. - at_boundary) * constraint[flat] / constraint[flat].sum()
+    log_weight = np.log(count[positive])
+    log_cost, direct_cost = _compute_log_shifted_shape_cost(linear,prior)
+    positive_cost = log_cost[positive]
+    log_ratio = log_weight-positive_cost
+    # log(R)-log(delta) can erase a near-unit ratio when both arguments are huge.
+    with np.errstate(over="ignore",under="ignore",divide="ignore"):
+        ratio = count[positive]/direct_cost[positive]
+    near_one = ((ratio >= .5) & (ratio <= 2.)
+                & (direct_cost[positive] >= np.finfo(float).tiny))
+    log_ratio[near_one] = np.log1p((count[positive][near_one]-direct_cost[positive][near_one])
+                                  /direct_cost[positive][near_one])
+    log_mass = np.full(shape,-np.inf)
+    log_boundary = np.logaddexp.reduce(log_ratio)
+    if log_boundary <= 0.:
+        log_mass[positive] = log_ratio
+        flat = (~positive) & np.isneginf(log_cost)
+        with np.errstate(divide="ignore"):
+            log_remaining = np.log(-np.expm1(log_boundary))
+        log_mass[flat] = (log_remaining+log_constraint[flat]
+                          -np.logaddexp.reduce(log_constraint[flat]))
     else:
-        low = max(float(np.max(positive_weight - positive_cost)), np.nextafter(0., 1.))
-        high = float(positive_weight.sum())
-        # After shifting the smallest cost to zero, t=lambda+min(cost) >= 0.
-        # sum(R/(cost+t)) decreases continuously and is <=1 at t=sum(R).
+        def compute_log_mass(log_multiplier):
+            r"""Return log x = log R - log(delta + t) for R > 0, given log t.
+
+            Apply the logaddexp correction last to preserve the small difference 1 - x near x = 1.
+            """
+            largest = np.maximum(positive_cost,log_multiplier)
+            correction = np.logaddexp(0.,np.minimum(positive_cost,log_multiplier)-largest)
+            leading = np.where(positive_cost >= log_multiplier,log_ratio,log_weight-log_multiplier)
+            return leading-correction
+
+        high = np.logaddexp.reduce(log_weight)
+        zero_cost = np.isneginf(positive_cost)
+        if np.any(zero_cost):
+            low = np.logaddexp.reduce(log_weight[zero_cost])
+        else:
+            # F(t)>=F(0)/(1+t/delta_min), so delta_min*(F(0)-1) brackets below.
+            low = positive_cost.min()+log_boundary+np.log(-np.expm1(-log_boundary))
+        low = min(low,high)
+        # t<=sum(R); bisect log t so even subnormal or unrepresentable t is usable.
         for _ in range(200):
-            # Each coordinate has mass <=1, hence t >= max(R-cost).
-            # A geometric midpoint resolves very small positive counts without
-            # thousands of absolute-precision bisections from t=0.
-            middle = (np.sqrt(low) * np.sqrt(high) if high > 2 * low
-                      else low + .5 * (high - low))
+            middle = low+.5*(high-low)
             if middle == low or middle == high:
                 break
-            value = float(np.sum(positive_weight / (positive_cost + middle)))
-            if value > 1.:
+            if np.logaddexp.reduce(compute_log_mass(middle)) > 0.:
                 low = middle
             else:
                 high = middle
-        multiplier = low + .5 * (high - low)
-        mass[positive] = positive_weight / (positive_cost + multiplier)
-        # Only correct scalar-solve roundoff, not an unconstrained proposal.
-        total = float(mass.sum())
-        if not np.isfinite(total) or not np.isclose(total, 1., rtol=1e-10, atol=1e-12):
+        log_mass[positive] = compute_log_mass(low+.5*(high-low))
+        log_total = np.logaddexp.reduce(log_mass.ravel())
+        if not np.isfinite(log_total) or abs(log_total) > 1.01e-10:
             raise ValueError("Shared-shape multiplier did not converge")
-        mass /= total
-    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        result = mass / constraint
+        log_mass -= log_total
+    log_result = log_mass-log_constraint
+    log_result[positive] = np.maximum(log_result[positive],np.log(np.nextafter(0.,1.)))
+    with np.errstate(over="ignore",under="ignore"):
+        result = np.exp(log_result)
     if not np.isfinite(result).all():
         raise ValueError("Shared shape is not finite")
     return result
@@ -750,7 +801,7 @@ class loop_DegreeCorrectedHypergraphBlockModel(loop_HypergraphBlockModel):
 
     def compute_external_field_list(self, use_omega=True):
         # DC external field: h_i(a)=sum_d w_d*theta_i^(d)*chi_d*[p_d*S_d]_a.
-        # S_d[a]=sum_j theta_j^(d)*q_j(a)，chi_d=2/[d(d-1)]。
+        # S_d[a] = sum_j theta_j^(d) q_j(a),  chi_d = 2/[d(d-1)].
         # Node-dependent activity requires an (N,K) field rather than a single K-vector.
         if self.log_marginals is None:
             raise ValueError("Initialize marginals first")
@@ -1063,19 +1114,25 @@ class loop_DegreeCorrectedHypergraphBlockModel(loop_HypergraphBlockModel):
             self._validate_bernoulli_parameters(theta=baseline)
         except ValueError as error:
             raise ValueError("Community activity ones baseline violates probability constraints") from error
-        fraction = 0.
-        trial = baseline
-        for attempt in range(41):
-            fraction = 2. ** -attempt
-            candidate = baseline + fraction * (proposed - baseline)
-            try:
-                self._validate_bernoulli_parameters(theta=candidate)
-            except ValueError:
-                continue
-            trial = candidate
-            break
-        else:
-            fraction = 0.
+        fractions = {}
+        trial = baseline.copy()
+        # Probability constraints separate by order; backtrack only the current layer.
+        for i in np.flatnonzero(active):
+            d = int(self.orders[i])
+            fractions[d] = 0.
+            for attempt in range(41):
+                fraction = 2. ** -attempt
+                candidate = trial.copy()
+                candidate[i] = baseline[i] + fraction * (proposed[i] - baseline[i])
+                try:
+                    self._validate_bernoulli_parameters(theta=candidate)
+                except ValueError:
+                    continue
+                trial = candidate
+                fractions[d] = fraction
+                break
+        # Keep the scalar diagnostic as the minimum accepted step for compatibility.
+        fraction = min(fractions.values(), default=1.)
         residual = np.full((len(self.orders), self.K), np.nan)
         residual[active] = (trial[active] - 1) @ membership
         if np.max(np.abs(residual[active]), initial=0) > 1e-9:
@@ -1084,6 +1141,7 @@ class loop_DegreeCorrectedHypergraphBlockModel(loop_HypergraphBlockModel):
         self._activity_learned_layers = active
         self.last_activity_update = dict(
             mode=self.theta_constraint, constraint_residual=residual, accepted_fraction=fraction,
+            accepted_fraction_by_order=fractions,
             objective_before=self._weighted_surrogate(stats, self.n, self.p, self.theta, regularization),
             objective_after=self._weighted_surrogate(stats, self.n, self.p, trial, regularization),
             solver=solver,
@@ -1247,7 +1305,7 @@ class loop_DegreeCorrectedHypergraphBlockModel(loop_HypergraphBlockModel):
             before = (None if reuse_activity_objectives else
                       self._weighted_surrogate(stats, *old, activity_regularization))
             bp_converged = self.converged
-            # Update theta first; shared-shape learning then uses its actual weighted community masses.
+            # Update theta first so the shared W uses the new activity-weighted community sizes.
             if learn_n:
                 n = self.updated_community_prior() if prior_update == "hard" else self.updated_community_prior_soft()
                 self._commit_parameters(n / n.sum(), self.p, self.theta)

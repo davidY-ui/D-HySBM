@@ -1490,7 +1490,7 @@ class loop_HypergraphBlockModel:
         self,
         use_omega: bool = True,
     ) -> np.ndarray:
-        """Compute the external field using community masses shared by all layers."""
+        """Compute the field from the expected community sizes sum_i q_i(a) shared by all orders."""
         # Preserve existing behavior: use_omega does not select a branch; self.omega still supplies weights.
         weights = [float(self.omega[int(d)]) for d in self.selected_hye_sizes]
         external_field_ = np.zeros(self.K, dtype=np.float64)
